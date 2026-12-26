@@ -1,0 +1,167 @@
+name: CUT STUDIO PRO Windows media engine
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install official Ubuntu cross-compiler tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 nasm make pkg-config autoconf automake libtool zip curl gpg
+      - name: Build and archive matching source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          BASE="$RUNNER_TEMP/cutstudio"
+          PREFIX="$BASE/prefix"
+          SRC="$BASE/source"
+          BUILD="$BASE/build"
+          OUT="$GITHUB_WORKSPACE/engine"
+          mkdir -p "$PREFIX" "$SRC" "$BUILD" "$OUT/bin" "$OUT/notices"
+          export PKG_CONFIG_PATH=
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          export CC=x86_64-w64-mingw32-gcc
+          export CXX=x86_64-w64-mingw32-g++
+          export AR=x86_64-w64-mingw32-ar
+          export RANLIB=x86_64-w64-mingw32-ranlib
+          JOBS="$(nproc)"
+          fetch() { curl --fail --location --retry 3 --silent --show-error "$1" -o "$2"; }
+          cd "$SRC"
+          fetch https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz ffmpeg-9.1.tar.xz
+          fetch https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz.asc ffmpeg-9.1.tar.xz.asc
+          fetch https://ffmpeg.org/ffmpeg-devel.asc ffmpeg-devel.asc
+          export GNUPGHOME="$BASE/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --import ffmpeg-devel.asc
+          gpg --batch --status-fd 1 --verify ffmpeg-9.1.tar.xz.asc ffmpeg-9.1.tar.xz | tee ffmpeg-signature.txt
+          grep -q 'VALIDSIG FCF986EA15E6E293A5644F10B4322F04D67658D8' ffmpeg-signature.txt
+          fetch 'https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9.orig.tar.gz' x264_0.164.3108+git31e19f9.orig.tar.gz
+          fetch 'https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9-2.dsc' x264.dsc
+          # Match the versioned Debian source archive to its published packaging manifest.
+          grep 'x264_0.164.3108+git31e19f9.orig.tar.gz' x264.dsc | awk 'length($1)==64 {print $1 "  " $3}' > x264.sha256
+          test -s x264.sha256
+          sha256sum --check x264.sha256
+          fetch https://www.libsdl.org/release/SDL2-2.32.10.tar.gz SDL2-2.32.10.tar.gz
+          echo '5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165  SDL2-2.32.10.tar.gz' | sha256sum --check
+          fetch https://github.com/FFmpeg/nv-codec-headers/releases/download/n12.2.72.0/nv-codec-headers-12.2.72.0.tar.gz nv-codec-headers-12.2.72.0.tar.gz
+          sha256sum *.tar.* > source-hashes.txt
+          cp "$GITHUB_WORKSPACE/.github/workflows/engine_build.yml" build-workflow.yml
+          dpkg-query -W > build-tool-versions.txt
+          {
+            echo "Build UTC: $(date -u +%FT%TZ)"
+            echo "GitHub commit: $GITHUB_SHA"
+            echo "Workflow run: $GITHUB_RUN_ID"
+            "$CC" --version
+          } > build-record.txt
+          mkdir "$BUILD/x264" "$BUILD/sdl2" "$BUILD/nv" "$BUILD/ffmpeg"
+          tar -xf x264_0.164.3108+git31e19f9.orig.tar.gz -C "$BUILD/x264" --strip-components=1
+          tar -xf SDL2-2.32.10.tar.gz -C "$BUILD/sdl2" --strip-components=1
+          tar -xf nv-codec-headers-12.2.72.0.tar.gz -C "$BUILD/nv" --strip-components=1
+          tar -xf ffmpeg-9.1.tar.xz -C "$BUILD/ffmpeg" --strip-components=1
+          cd "$BUILD/x264"
+          ./configure --prefix="$PREFIX" --host=x86_64-w64-mingw32 --cross-prefix=x86_64-w64-mingw32- --enable-static --disable-cli --disable-opencl
+          make -j"$JOBS"
+          make install
+          cp config.mak "$SRC/x264-config.mak"
+          cp COPYING "$OUT/notices/x264-COPYING.txt"
+          cd "$BUILD/sdl2"
+          ./configure --prefix="$PREFIX" --host=x86_64-w64-mingw32 --disable-shared --enable-static --disable-hidapi --disable-joystick --disable-haptic --disable-sensor
+          make -j"$JOBS"
+          make install
+          cp config.log "$SRC/SDL2-config.log"
+          cp LICENSE.txt "$OUT/notices/SDL2-LICENSE.txt"
+          cd "$BUILD/nv"
+          make install PREFIX="$PREFIX"
+          cp README "$SRC/nv-codec-headers-README.txt" 2>/dev/null || cp README.md "$SRC/nv-codec-headers-README.txt"
+          cd "$BUILD/ffmpeg"
+          # No third-party default autodetection: only the explicitly archived inputs.
+          # All FFmpeg native demuxers, codecs and filters remain available.
+          ./configure --prefix="$PREFIX" --arch=x86_64 --target-os=mingw32 --cross-prefix=x86_64-w64-mingw32- --enable-cross-compile --disable-autodetect --disable-network --enable-gpl --enable-version3 --disable-shared --enable-static --enable-libx264 --enable-sdl2 --enable-ffplay --enable-ffprobe --enable-ffnvcodec --enable-nvenc --pkg-config-flags=--static --extra-cflags="-I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib -static -static-libgcc -static-libstdc++" --disable-debug --disable-doc
+          make -j"$JOBS"
+          for bin in ffmpeg ffprobe ffplay; do
+            test -f "$bin.exe"
+            x86_64-w64-mingw32-strip "$bin.exe"
+            cp "$bin.exe" "$OUT/bin/"
+            x86_64-w64-mingw32-objdump -p "$bin.exe" | grep 'DLL Name:' >> "$SRC/windows-imports.txt"
+          done
+          # The intended build is standalone; fail rather than silently depend on extra runtime DLLs.
+          if grep -Eiq 'DLL Name: (libgcc|libstdc\+\+|libwinpthread|msys|cygwin|SDL|libx264)' "$SRC/windows-imports.txt"; then
+            echo "Unexpected non-Windows runtime DLL"; cat "$SRC/windows-imports.txt"; exit 1
+          fi
+          cp ffbuild/config.mak "$SRC/ffmpeg-config.mak"
+          cp ffbuild/config.log "$SRC/ffmpeg-config.log"
+          cp config.h "$SRC/ffmpeg-config.h"
+          cp COPYING.GPLv3 "$OUT/notices/FFmpeg-COPYING.GPLv3.txt"
+          cp COPYING.GPLv2 "$OUT/notices/FFmpeg-COPYING.GPLv2.txt"
+          cp COPYING.LGPLv3 "$OUT/notices/FFmpeg-COPYING.LGPLv3.txt"
+          cp -r "$OUT/notices" "$SRC/"
+          cat > "$SRC/README.txt" <<'EOF'
+          CUT STUDIO PRO media engine: independently invoked FFmpeg CLI programs.
+          Source bundle includes the exact fetched FFmpeg 9.1, x264,
+          SDL2, NVIDIA header archives and build workflow/configuration.
+          FFmpeg executable build is distributed under GPL version 3 or later.
+          The original rights and conditions of each included source apply.
+          Build on Ubuntu 24.04 using the commands in build-workflow.yml.
+          No CUT STUDIO PRO license key is required to access, build or redistribute
+          the included open-source components under their own licenses.
+          NVIDIA GPU operation requires a compatible separately installed driver.
+          EOF
+          (cd "$OUT" && sha256sum bin/*.exe > "$SRC/binary-hashes.txt")
+          (cd "$SRC" && zip -q -r "$OUT/FFmpeg-Corresponding-Source.zip" .)
+          cd "$OUT"
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          root=pathlib.Path('.')
+          names=['bin/ffmpeg.exe','bin/ffprobe.exe','bin/ffplay.exe','FFmpeg-Corresponding-Source.zip']
+          data={'schema':1,'engine':'cutstudio-ffmpeg-9.1','files':{p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in names}}
+          (root/'engine-manifest.json').write_text(json.dumps(data,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-build-intermediate
+          path: engine/
+          if-no-files-found: error
+          retention-days: 2
+  smoke-test:
+    needs: compile
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-build-intermediate
+          path: engine
+      - name: Test Windows x64 tools and software H.264
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $f = (Resolve-Path 'engine/bin/ffmpeg.exe').Path
+          $probe = (Resolve-Path 'engine/bin/ffprobe.exe').Path
+          $play = (Resolve-Path 'engine/bin/ffplay.exe').Path
+          & $f -version
+          if ($LASTEXITCODE) { throw 'FFmpeg failed' }
+          & $probe -version
+          if ($LASTEXITCODE) { throw 'FFprobe failed' }
+          & $play -version
+          if ($LASTEXITCODE) { throw 'FFplay failed' }
+          $enc = & $f -hide_banner -encoders
+          if (($LASTEXITCODE -ne 0) -or (($enc -join ' ') -notmatch 'libx264') -or (($enc -join ' ') -notmatch 'h264_nvenc')) { throw 'Encoder missing' }
+          & $f -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=320x240:rate=30:duration=2' -f lavfi -i 'anullsrc=r=48000:cl=stereo:d=2' -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest test.mp4
+          if (($LASTEXITCODE -ne 0) -or !(Test-Path test.mp4)) { throw 'CPU export failed' }
+          & $f -hide_banner -loglevel error -y -i test.mp4 -filter_complex '[0:v]trim=start=0.2:end=1.5,setpts=PTS-STARTPTS[v];[0:a]atrim=start=0.2:end=1.5,asetpts=PTS-STARTPTS[a]' -map '[v]' -map '[a]' -c:v libx264 -c:a aac -movflags +faststart cut.mp4
+          if (($LASTEXITCODE -ne 0) -or !(Test-Path cut.mp4)) { throw 'Cut failed' }
+          & $probe -v error -show_format -show_streams -of json cut.mp4
+          if ($LASTEXITCODE) { throw 'Probe failed' }
+          Set-Content -Encoding utf8 engine/windows-smoke-test.txt 'PASS: Windows tools start, CPU H.264/AAC export, trim and probe. NVIDIA hardware and GUI not tested in CI.'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CUTSTUDIO_ENGINE_WIN64
+          path: engine/
+          if-no-files-found: error
+          retention-days: 30
