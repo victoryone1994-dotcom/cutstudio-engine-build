@@ -24,8 +24,12 @@ jobs:
           BUILD="$BASE/build"
           OUT="$GITHUB_WORKSPACE/engine"
           mkdir -p "$PREFIX" "$SRC" "$BUILD" "$OUT/bin" "$OUT/notices"
-          export PKG_CONFIG_PATH=
+          # The cross compiler need not have a triplet-prefixed pkg-config binary.
+          # Only search metadata from our explicitly built Windows dependencies.
+          export PKG_CONFIG=/usr/bin/pkg-config
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+          unset PKG_CONFIG_SYSROOT_DIR
           export CC=x86_64-w64-mingw32-gcc
           export CXX=x86_64-w64-mingw32-g++
           export AR=x86_64-w64-mingw32-ar
@@ -82,7 +86,18 @@ jobs:
           cd "$BUILD/ffmpeg"
           # No third-party default autodetection: only the explicitly archived inputs.
           # All FFmpeg native demuxers, codecs and filters remain available.
-          ./configure --prefix="$PREFIX" --arch=x86_64 --target-os=mingw32 --cross-prefix=x86_64-w64-mingw32- --enable-cross-compile --disable-autodetect --disable-network --enable-gpl --enable-version3 --disable-shared --enable-static --enable-libx264 --enable-sdl2 --enable-ffplay --enable-ffprobe --enable-ffnvcodec --enable-nvenc --pkg-config-flags=--static --extra-cflags="-I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib -static -static-libgcc -static-libstdc++" --disable-debug --disable-doc
+          # Show the actual package metadata and link flags before configuring.
+          for dep in x264 sdl2 ffnvcodec; do
+            echo "=== $dep ==="
+            "$PKG_CONFIG" --print-errors --exists "$dep"
+            "$PKG_CONFIG" --modversion "$dep"
+            "$PKG_CONFIG" --static --cflags --libs "$dep"
+          done
+          if ! ./configure --prefix="$PREFIX" --arch=x86_64 --target-os=mingw32 --cross-prefix=x86_64-w64-mingw32- --enable-cross-compile --disable-autodetect --disable-network --enable-gpl --enable-version3 --disable-shared --enable-static --enable-libx264 --enable-sdl2 --enable-ffplay --enable-ffprobe --enable-ffnvcodec --enable-nvenc --pkg-config=/usr/bin/pkg-config --pkg-config-flags=--static --extra-cflags="-I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib -static -static-libgcc -static-libstdc++" --disable-debug --disable-doc; then
+            echo "=== FFmpeg configure failure: last 180 lines ==="
+            if test -f ffbuild/config.log; then tail -n 180 ffbuild/config.log; fi
+            exit 1
+          fi
           make -j"$JOBS"
           for bin in ffmpeg ffprobe ffplay; do
             test -f "$bin.exe"
@@ -122,6 +137,16 @@ jobs:
           data={'schema':1,'engine':'cutstudio-ffmpeg-9.1','files':{p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in names}}
           (root/'engine-manifest.json').write_text(json.dumps(data,indent=2))
           PY
+      - name: Save configure diagnostics if build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-build-diagnostics
+          path: |
+            ${{ runner.temp }}/cutstudio/build/ffmpeg/ffbuild/config.log
+            ${{ runner.temp }}/cutstudio/prefix/lib/pkgconfig/*.pc
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: engine-build-intermediate
